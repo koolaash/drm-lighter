@@ -161,68 +161,57 @@ local function HasFuelNearby()
 end
 
 -- Start fire at location
-RegisterNetEvent('lighter:client:startFire', function(coords)
-    local playerPed = PlayerPedId()
-    local playerCoords = GetEntityCoords(playerPed)
-    local playerHeading = GetEntityHeading(playerPed)
+RegisterNetEvent('lighter:client:startFire', function(coords, sourcePlayer)
+    -- coords is the EXACT position where fire should start (from the player who lit it)
+    local ignitionPoint = coords
     
-    -- Calculate position in front of player (0.5 meters forward)
-    local forwardX = playerCoords.x + math.sin(math.rad(playerHeading)) * 0.5
-    local forwardY = playerCoords.y + math.cos(math.rad(playerHeading)) * 0.5
-    
-    -- Get ground Z coordinate
-    local _, groundZ = GetGroundZFor_3dCoord(forwardX, forwardY, playerCoords.z, false)
-    local ignitionPoint = vector3(forwardX, forwardY, groundZ)
-    
-    -- Remove ALL fuel trails within 20 meters of ignition point
-    local removedTrails = 0
-    for id, trail in pairs(fuelTrails) do
-        local distance = #(ignitionPoint - trail.coords)
-        if distance < 20.0 then
-            fuelTrails[id] = nil
-            removedTrails = removedTrails + 1
-        end
-    end
-    
-    if removedTrails > 0 then
-        -- print(string.format("Consumed %d fuel trails within 20m radius", removedTrails))
-    end
-    
-    -- Create smaller, less powerful fire
-    local currentFires = {}
-    for i = 1, 3 do
-        local offset = vector3(
-            ignitionPoint.x + (math.random() * 0.6 - 0.5),
-            ignitionPoint.y + (math.random() * 0.6 - 0.5),
-            ignitionPoint.z
-        )
-        local fireHandle = StartScriptFire(offset.x, offset.y, offset.z, 8, true)
-        table.insert(activeFires, fireHandle)
-        table.insert(currentFires, fireHandle)
-    end
-    
-    -- Smaller ignition explosion
-    AddExplosion(ignitionPoint.x, ignitionPoint.y, ignitionPoint.z, 12, 0.1, true, false, 0.1)
-    
-    -- Extinguish fires after 3 seconds
-    SetTimeout(3000, function()
-        for _, fire in pairs(currentFires) do
-            if DoesEntityExist(fire) then
-                RemoveScriptFire(fire)
+    -- Only remove fuel trails and do calculations if we're on the client that started the fire
+    if sourcePlayer == GetPlayerServerId(PlayerId()) then
+        -- Remove ALL fuel trails within 20 meters of ignition point
+        local removedTrails = 0
+        for id, trail in pairs(fuelTrails) do
+            local distance = #(ignitionPoint - trail.coords)
+            if distance < 20.0 then
+                fuelTrails[id] = nil
+                removedTrails = removedTrails + 1
             end
         end
+        
+        if removedTrails > 0 then
+            print(string.format("Consumed %d fuel trails within 20m radius", removedTrails))
+        end
+    end
+    
+    -- Create single small fire at the EXACT position (all clients see same fire location)
+    local fireHandle = StartScriptFire(ignitionPoint.x, ignitionPoint.y, ignitionPoint.z, 8, true)
+    
+    -- Store fire info for cleanup
+    local fireInfo = {
+        handle = fireHandle,
+        coords = ignitionPoint
+    }
+    table.insert(activeFires, fireInfo)
+    
+    print(string.format("Fire started at: %s", tostring(ignitionPoint)))
+    
+    -- Extinguish fire after 5 seconds
+    SetTimeout(5000, function()
+        -- Use StopFireInRange to properly extinguish the fire
+        StopFireInRange(ignitionPoint.x, ignitionPoint.y, ignitionPoint.z, 1.0)
+        
+        if fireHandle then
+            RemoveScriptFire(fireHandle)
+        end
+        
+        print("Fire extinguished after 5 seconds")
         
         -- Remove from active fires list
         for i = #activeFires, 1, -1 do
-            for _, currentFire in pairs(currentFires) do
-                if activeFires[i] == currentFire then
-                    table.remove(activeFires, i)
-                    break
-                end
+            if activeFires[i].handle == fireHandle then
+                table.remove(activeFires, i)
+                break
             end
         end
-        
-        -- print("Fire extinguished after 3 seconds")
     end)
 end)
 
@@ -261,11 +250,22 @@ RegisterNetEvent('lighter:client:useLighter', function()
         local hasFuel, fuelCoords = HasFuelNearby()
         
         if hasFuel then
+            -- Calculate the EXACT ignition point in front of THIS player
+            local playerCoords = GetEntityCoords(playerPed)
+            local playerHeading = GetEntityHeading(playerPed)
+            
+            local forwardX = playerCoords.x + math.sin(math.rad(playerHeading)) * 0.5
+            local forwardY = playerCoords.y + math.cos(math.rad(playerHeading)) * 0.5
+            local _, groundZ = GetGroundZFor_3dCoord(forwardX, forwardY, playerCoords.z, false)
+            local ignitionPoint = vector3(forwardX, forwardY, groundZ)
+            
             lib.notify({
                 type = 'success',
                 description = 'Fire ignited!'
             })
-            TriggerServerEvent('lighter:server:startFire', fuelCoords)
+            
+            -- Send the EXACT ignition point to server
+            TriggerServerEvent('lighter:server:startFire', ignitionPoint)
         else
             lib.notify({
                 type = 'inform',
@@ -283,12 +283,13 @@ RegisterNetEvent('lighter:client:useLighter', function()
     usingLighter = false
 end)
 
+
 -- Debug command
 RegisterCommand('testfuel', function()
     local hasFuel, coords = HasFuelNearby()
     
     if hasFuel then
-        -- print("Fuel detected at: " .. tostring(coords))
+        print("Fuel detected at: " .. tostring(coords))
         lib.notify({
             type = 'success',
             description = 'Fuel detected!'
@@ -296,9 +297,9 @@ RegisterCommand('testfuel', function()
         
         local playerCoords = GetEntityCoords(PlayerPedId())
         local nearbyTrails = GetNearbyFuelTrails(playerCoords, 20.0)
-        -- print(string.format("Total fuel trails within 20m: %d", #nearbyTrails))
+        print(string.format("Total fuel trails within 20m: %d", #nearbyTrails))
     else
-        -- print("No fuel detected")
+        print("No fuel detected")
         lib.notify({
             type = 'error',
             description = 'No fuel nearby'
@@ -324,9 +325,10 @@ end)
 AddEventHandler('onResourceStop', function(resourceName)
     if GetCurrentResourceName() ~= resourceName then return end
     
-    for _, fire in pairs(activeFires) do
-        if DoesEntityExist(fire) then
-            RemoveScriptFire(fire)
+    for _, fireInfo in pairs(activeFires) do
+        StopFireInRange(fireInfo.coords.x, fireInfo.coords.y, fireInfo.coords.z, 1.0)
+        if fireInfo.handle then
+            RemoveScriptFire(fireInfo.handle)
         end
     end
 end)
